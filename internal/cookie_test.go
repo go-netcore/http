@@ -1,0 +1,84 @@
+package internal
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/go-netcore/core"
+
+	"github.com/go-netcore/abs/http/cookie"
+	"github.com/go-netcore/abs/http/header"
+)
+
+func TestRequestCookieParsesOnceAndFindsValues(t *testing.T) {
+	cookies := &DefaultRequestCookie{R: []string{"a=1; b=2"}}
+	if ok, value := cookies.TryGetValue("a"); !ok || value != "1" {
+		t.Fatalf("a = %q, %v", value, ok)
+	}
+	if !cookies.L {
+		t.Fatal("cookie source was not marked as loaded")
+	}
+	if cookies.Count() != 2 || !cookies.ContainsKey("b") {
+		t.Fatalf("unexpected cookie set: %#v", cookies.Store())
+	}
+}
+
+func TestRequestCookieReturnsSnapshots(t *testing.T) {
+	cookies := &DefaultRequestCookie{R: []string{"a=1; b=2"}}
+	store := cookies.Store()
+	store["a"] = "mutated"
+	delete(store, "b")
+	if ok, value := cookies.TryGetValue("a"); !ok || value != "1" {
+		t.Fatalf("a = %q, %v, want original value", value, ok)
+	}
+	if !cookies.ContainsKey("b") {
+		t.Fatal("Store mutation removed an internal cookie")
+	}
+
+	builders := cookies.Cookies()
+	if len(builders) == 0 {
+		t.Fatal("Cookies() returned no builders")
+	}
+	builders[0].Name().Set("mutated")
+	if ok, _ := cookies.TryGetValue("a"); !ok {
+		t.Fatal("Cookies mutation changed the internal builder slice")
+	}
+}
+
+func TestResponseCookieAppendDelete(t *testing.T) {
+	headers := header.NewDefaultHeader()
+	headers.Set("X-Other", "keep")
+	cookies := core.New[*DefaultResponseCookie](headers)
+	cookies.Append("a", "1")
+	cookies.AppendWithOptions("b", "2", cookie.Options{})
+	cookies.Append("c", "3")
+	cookies.Delete("b")
+
+	if got := headers.Get("X-Other"); got != "keep" {
+		t.Fatalf("unrelated header = %q", got)
+	}
+	if headers.ContainsKey("b") {
+		t.Fatal("Delete removed a header with the cookie name instead of Set-Cookie")
+	}
+	values := headers.Values(header.SetCookie)
+	joined := strings.Join(values, "\n")
+	if strings.Contains(joined, "b=2") {
+		t.Fatalf("deleted cookie remains in Set-Cookie: %q", joined)
+	}
+	if !strings.Contains(joined, "a=1") || !strings.Contains(joined, "c=3") {
+		t.Fatalf("unexpected Set-Cookie values: %q", joined)
+	}
+	if !strings.Contains(joined, "b=;") || !strings.Contains(joined, "Max-Age=0") {
+		t.Fatalf("expired deletion cookie missing: %q", joined)
+	}
+}
+
+func TestResponseCookieDeleteWithoutExistingCookie(t *testing.T) {
+	headers := header.NewDefaultHeader()
+	cookies := core.New[*DefaultResponseCookie](headers)
+	cookies.Delete("session")
+	values := headers.Values(header.SetCookie)
+	if len(values) != 1 || !strings.Contains(values[0], "session=") {
+		t.Fatalf("Set-Cookie = %v", values)
+	}
+}

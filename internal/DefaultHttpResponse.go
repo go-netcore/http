@@ -33,21 +33,49 @@ const (
 	responseIdle responseState = iota
 	responseStarting
 	responseStarted
+	responseFailed
 	responseCompleting
 	responseCompleted
 )
 
+type responseCanceledError struct {
+	cause error
+}
+
+func (t *responseCanceledError) Error() string {
+	return "task was canceled"
+}
+
+func (t *responseCanceledError) Unwrap() error {
+	return t.cause
+}
+
+func isResponseCanceled(err error) bool {
+	var canceled *responseCanceledError
+	return errors.As(err, &canceled)
+}
+
+type responseBodyAborter interface {
+	AbortAsync() threading.Task
+}
+
 type DefaultHttpResponse struct {
-	_features       *features.FeatureReferences[responseInterface]
-	_r              http.IHttpRequest
-	_mu             sync.Mutex
-	_starting       []responseCallback
-	_completed      []responseCallback
-	_startFired     bool
-	_completedFired bool
-	_startTask      threading.Task
-	_completeTask   threading.Task
-	_state          responseState
+	_features        *features.FeatureReferences[responseInterface]
+	_r               http.IHttpRequest
+	_mu              sync.Mutex
+	_starting        []responseCallback
+	_completed       []responseCallback
+	_startFired      bool
+	_completedFired  bool
+	_startTask       threading.Task
+	_completeTask    threading.Task
+	_startRunning    bool
+	_startWait       chan struct{}
+	_startResult     threading.Task
+	_completeRunning bool
+	_completeWait    chan struct{}
+	_completeResult  threading.Task
+	_state           responseState
 }
 
 func (t *DefaultHttpResponse) Ctor() {
@@ -57,6 +85,12 @@ func (t *DefaultHttpResponse) Ctor() {
 	t._completedFired = false
 	t._startTask = nil
 	t._completeTask = nil
+	t._startRunning = false
+	t._startWait = nil
+	t._startResult = nil
+	t._completeRunning = false
+	t._completeWait = nil
+	t._completeResult = nil
 	t._state = responseIdle
 }
 
@@ -149,101 +183,279 @@ func (t *DefaultHttpResponse) ContentType() core.Property[string] {
 	})
 }
 
-func (t *DefaultHttpResponse) WriteAsync(content, contentType, charset string, cancellationToken *threading.CancellationToken) threading.Task {
+func (t *DefaultHttpResponse) WriteAsync(content, contentType, charset string, cancellationToken *threading.CancellationToken) (r threading.Task) {
 	if value := buildContentType(contentType, charset); value != "" {
 		t.Headers().Set(header.ContentType, value)
 	}
-	return threading.RunTaskWithError(func(states ...any) (err error) {
-		defer func() {
-			complete := t.CompleteAsync()
-			complete.Wait()
-			if completeErr := responseTaskError(complete); err == nil {
-				err = completeErr
-			}
-		}()
-		start := t.StartAsync(cancellationToken)
-		start.Wait()
-		if err = responseTaskError(start); err != nil {
-			return err
+
+	var err error
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r = threading.FromError(fmt.Errorf("task panic: %v", recovered))
 		}
-		if _, err = t.WriteBody([]byte(content)); err != nil {
-			return fmt.Errorf("http write content error: %w", err)
+	}()
+	// CompleteAsync 必须在退出前执行，即使 Start/WriteBody 返回错误。
+	defer func() {
+		complete := t.CompleteAsync()
+		complete.Wait()
+		if completeErr := responseTaskError(complete); err == nil {
+			err = completeErr
 		}
-		return nil
-	}, cancellationToken)
+		if err != nil {
+			r = threading.FromError(err)
+			return
+		}
+		r = threading.CompletedTask()
+	}()
+
+	start := t.start(false, cancellationToken)
+	start.Wait()
+	if err = responseTaskError(start); err != nil {
+		return
+	}
+	if _, err = t.WriteBody([]byte(content)); err != nil {
+		err = fmt.Errorf("http write content error: %w", err)
+		return
+	}
+	return
 }
 
 func (t *DefaultHttpResponse) StartAsync(cancellationToken *threading.CancellationToken) threading.Task {
-	body := t.bodyFeature()
+	return t.start(true, cancellationToken)
+}
+
+func (t *DefaultHttpResponse) start(flush bool, cancellationToken *threading.CancellationToken) threading.Task {
 	t._mu.Lock()
 	if t._startTask != nil {
 		task := t._startTask
 		t._mu.Unlock()
 		return task
 	}
+	if t._startRunning {
+		return t.joinStartLocked()
+	}
+
 	t._startFired = true
 	t._state = responseStarting
 	callbacks := append([]responseCallback(nil), t._starting...)
-	task := threading.NewTaskWithError(func(states ...any) error {
-		if err := executeResponseCallbacks(callbacks); err != nil {
-			if !body.HasStarted() {
-				t.responseFeature().StatusCode().Set(500)
-			}
-			return err
-		}
-		started := body.StartAsync(cancellationToken)
-		started.Wait()
-		if err := responseTaskError(started); err != nil {
-			return err
-		}
+	wait := make(chan struct{})
+	t._startRunning = true
+	t._startWait = wait
+	t._startResult = nil
+	t._mu.Unlock()
+
+	err := t.runStart(flush, cancellationToken, callbacks)
+	result := completedResponseTask(err)
+
+	t._mu.Lock()
+	t._startResult = result
+	t._startRunning = false
+	t._startWait = nil
+	t.finishStartLocked(result)
+	task := t._startTask
+	if task == nil {
+		task = result
+		t._startTask = task
+	}
+	close(wait)
+	t._mu.Unlock()
+	return task
+}
+
+func (t *DefaultHttpResponse) joinStartLocked() threading.Task {
+	wait := t._startWait
+	task := threading.NewTaskWithError(func(...any) error {
+		<-wait
 		t._mu.Lock()
-		if t._state == responseStarting {
-			t._state = responseStarted
-		}
+		result := t._startResult
 		t._mu.Unlock()
-		return nil
+		return responseTaskError(result)
 	})
 	t._startTask = task
 	t._mu.Unlock()
-	task.Start(cancellationToken)
+	task.Start(nil)
 	return task
 }
 
 func (t *DefaultHttpResponse) CompleteAsync() threading.Task {
-	body := t.bodyFeature()
 	t._mu.Lock()
 	if t._completeTask != nil {
 		task := t._completeTask
 		t._mu.Unlock()
 		return task
 	}
+	if t._completeRunning {
+		return t.joinCompleteLocked()
+	}
+
+	startPending := t._startRunning || t._state == responseStarting
 	t._completedFired = true
 	t._state = responseCompleting
 	callbacks := append([]responseCallback(nil), t._completed...)
-	task := threading.NewTaskWithError(func(states ...any) error {
-		var result error
-		start := t.StartAsync(nil)
-		start.Wait()
-		if err := responseTaskError(start); err != nil {
-			result = err
+	// 启动尚未结束时，完成操作必须异步等待启动任务，否则 OnStarting 中
+	// 重入 CompleteAsync 会等待自己。普通完成和完成回调仍然内联执行。
+	if startPending {
+		task := threading.NewTaskWithError(func(...any) error {
+			return t.runComplete(callbacks)
+		})
+		t._completeTask = task
+		t._mu.Unlock()
+		threading.WhenCompleted(task, func() { t.finishComplete() })
+		task.Start(nil)
+		return task
+	}
+
+	wait := make(chan struct{})
+	t._completeRunning = true
+	t._completeWait = wait
+	t._completeResult = nil
+	t._mu.Unlock()
+
+	err := t.runComplete(callbacks)
+	result := completedResponseTask(err)
+
+	t._mu.Lock()
+	t._completeResult = result
+	t._completeRunning = false
+	t._completeWait = nil
+	t.finishCompleteLocked()
+	task := t._completeTask
+	if task == nil {
+		task = result
+		t._completeTask = task
+	}
+	close(wait)
+	t._mu.Unlock()
+	return task
+}
+
+func (t *DefaultHttpResponse) joinCompleteLocked() threading.Task {
+	wait := t._completeWait
+	task := threading.NewTaskWithError(func(...any) error {
+		<-wait
+		t._mu.Lock()
+		result := t._completeResult
+		t._mu.Unlock()
+		return responseTaskError(result)
+	})
+	t._completeTask = task
+	t._mu.Unlock()
+	task.Start(nil)
+	return task
+}
+
+func (t *DefaultHttpResponse) runStart(flush bool, cancellationToken *threading.CancellationToken, callbacks []responseCallback) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("task panic: %v", recovered)
+		}
+	}()
+	if cancellationToken != nil && cancellationToken.IsCancel() {
+		return &responseCanceledError{}
+	}
+
+	body := t.bodyFeature()
+	if err = t.executeResponseCallbacks(callbacks); err != nil {
+		if cancellationToken != nil && cancellationToken.IsCancel() {
+			return &responseCanceledError{cause: err}
+		}
+		if !body.HasStarted() {
+			t.responseFeature().StatusCode().Set(500)
+		}
+		return err
+	}
+
+	var started threading.Task
+	if !flush {
+		if deferred, ok := body.(interface {
+			StartAsyncDeferred(*threading.CancellationToken) threading.Task
+		}); ok {
+			started = deferred.StartAsyncDeferred(cancellationToken)
+		}
+	}
+	if started == nil {
+		started = body.StartAsync(cancellationToken)
+	}
+	started.Wait()
+	err = responseTaskError(started)
+	if err != nil && cancellationToken != nil && cancellationToken.IsCancel() {
+		return &responseCanceledError{cause: err}
+	}
+	return err
+}
+
+func (t *DefaultHttpResponse) runComplete(callbacks []responseCallback) (result error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result = fmt.Errorf("task panic: %v", recovered)
+		}
+	}()
+
+	body := t.bodyFeature()
+	start := t.start(false, nil)
+	start.Wait()
+	startErr := responseTaskError(start)
+	if isResponseCanceled(startErr) {
+		result = startErr
+		_ = abortResponseBody(body)
+	} else {
+		if startErr != nil {
+			result = startErr
 		}
 		completed := body.CompleteAsync()
 		completed.Wait()
 		if err := responseTaskError(completed); result == nil {
 			result = err
 		}
-		if err := executeResponseCallbacks(callbacks); result == nil {
-			result = err
+	}
+	if err := t.executeResponseCallbacks(callbacks); result == nil {
+		result = err
+	}
+	return result
+}
+
+func abortResponseBody(body features.IHttpResponseBodyFeature) (result error) {
+	if body == nil {
+		return nil
+	}
+	aborter, ok := body.(responseBodyAborter)
+	if !ok || aborter == nil {
+		return nil
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result = fmt.Errorf("http response abort panic: %v", recovered)
 		}
-		t._mu.Lock()
-		t._state = responseCompleted
-		t._mu.Unlock()
-		return result
-	})
-	t._completeTask = task
+	}()
+	return responseTaskError(aborter.AbortAsync())
+}
+
+func (t *DefaultHttpResponse) finishStartLocked(task threading.Task) {
+	if t._state != responseStarting {
+		return
+	}
+	if task != nil && task.IsCanceled() {
+		t._state = responseFailed
+		return
+	}
+	t._state = responseStarted
+}
+
+func (t *DefaultHttpResponse) finishComplete() {
+	t._mu.Lock()
+	t.finishCompleteLocked()
 	t._mu.Unlock()
-	task.Start(nil)
-	return task
+}
+
+func (t *DefaultHttpResponse) finishCompleteLocked() {
+	t._state = responseCompleted
+}
+
+func completedResponseTask(err error) threading.Task {
+	if err != nil {
+		return threading.FromError(err)
+	}
+	return threading.CompletedTask()
 }
 
 func (t *DefaultHttpResponse) OnStarting(callback func(any) threading.Task, state any) {
@@ -274,7 +486,7 @@ type responseCallback struct {
 	state    any
 }
 
-func executeResponseCallbacks(callbacks []responseCallback) (result error) {
+func (t *DefaultHttpResponse) executeResponseCallbacks(callbacks []responseCallback) (result error) {
 	for i := len(callbacks) - 1; i >= 0; i-- {
 		func() {
 			defer func() {
@@ -285,6 +497,11 @@ func executeResponseCallbacks(callbacks []responseCallback) (result error) {
 				}
 			}()
 			if task := callbacks[i].callback(callbacks[i].state); task != nil {
+				if t.currentResponseTask(task) {
+					// 回调可以重入 StartAsync/CompleteAsync。若它直接返回当前响应
+					// 操作的任务，等待该任务会等待正在执行回调的自己。
+					return
+				}
 				task.Wait()
 				if err := responseTaskError(task); result == nil {
 					result = err
@@ -293,6 +510,12 @@ func executeResponseCallbacks(callbacks []responseCallback) (result error) {
 		}()
 	}
 	return result
+}
+
+func (t *DefaultHttpResponse) currentResponseTask(task threading.Task) bool {
+	t._mu.Lock()
+	defer t._mu.Unlock()
+	return task == t._startTask || task == t._completeTask
 }
 
 func responseTaskError(task threading.Task) error {

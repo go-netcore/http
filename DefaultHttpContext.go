@@ -5,8 +5,18 @@
 package http
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"net"
+	std "net/http"
+	"strconv"
+	"strings"
+
 	"github.com/go-netcore/abs/http"
 	"github.com/go-netcore/abs/http/features"
+	"github.com/go-netcore/abs/http/header"
 	"github.com/go-netcore/abs/http/session"
 	"github.com/go-netcore/abs/security"
 	"github.com/go-netcore/abs/websockets"
@@ -136,10 +146,6 @@ func (t *DefaultHttpContext) lifetimeFeature() features.IHttpRequestLifetimeFeat
 	return features.Fetch[featureInterfaces, features.IHttpRequestLifetimeFeature, any](t._features, &t._features.Cache.Lifetime, nil, nil)
 }
 
-func (t *DefaultHttpContext) requestIdentifierFeature() features.IHttpRequestIdentifierFeature {
-	return features.Fetch[featureInterfaces, features.IHttpRequestIdentifierFeature, any](t._features, &t._features.Cache.RequestIdentifier, nil, nil)
-}
-
 func (t *DefaultHttpContext) WebSocket() websockets.IWebSocketSupervisor {
 	return features.Fetch(t._features, &t._features.Cache.Websocket, nil, func(state any) websockets.IWebSocketSupervisor {
 		supervisor := &internal.DefaultWebSocketSupervisor{}
@@ -173,4 +179,203 @@ func (t *DefaultHttpContext) User() core.Property[*security.ClaimsPrincipal] {
 			panic("http feature [IHttpAuthenticationFeature] is not available")
 		}
 	})
+}
+
+func (t *DefaultHttpContext) ToStd() (*std.Request, http.IHttpStandardResponse) {
+	responseFeature, ok := t.Features().Get(core.TypeOf[features.IHttpResponseFeature]()).(features.IHttpResponseFeature)
+	if !ok || responseFeature == nil {
+		panic("HTTP response feature is not available")
+	}
+	req := responseFeature.RequestFeature()
+	if req == nil {
+		panic("HTTP request feature is not available")
+	}
+	requestURL := req.Url().Get()
+	if requestURL == nil {
+		panic("HTTP request URL is not available")
+	}
+	urlCopy := *requestURL
+	if urlCopy.Scheme == "" {
+		urlCopy.Scheme = req.Scheme().Get()
+	}
+	if urlCopy.Host == "" {
+		urlCopy.Host = req.Host().Get()
+	}
+
+	headerFeature := req.Headers().Get()
+	headers := make(map[string][]string)
+	transferEncoding := []string(nil)
+	trailers := make(map[string][]string)
+	if headerFeature != nil {
+		headers = headerFeature.Store().Get()
+		transferEncoding = append([]string(nil), headerFeature.TransferEncoding().Get()...)
+		if trailer := headerFeature.Trailer().Get(); trailer != nil {
+			trailers = trailer.Store().Get()
+		}
+		deleteHeaderFold(headers, header.Host)
+		deleteHeaderFold(headers, header.TransferEncoding)
+		if req.Chunked().Get() {
+			declared := headerValuesFold(headers, header.Trailer)
+			deleteHeaderFold(headers, header.Trailer)
+			deleteHeaderFold(headers, header.ContentLength)
+			trailers = declareStandardTrailers(trailers, declared)
+		}
+	}
+	if headers == nil {
+		headers = make(map[string][]string)
+	}
+	var body io.ReadCloser = std.NoBody
+	if stream := req.Body().Get(); stream != nil {
+		body = stream
+		if headerFeature != nil {
+			standardBody := &internal.StandardRequestBody{}
+			standardBody.Ctor_(body, func() map[string][]string {
+				trailer := headerFeature.Trailer().Get()
+				if trailer == nil {
+					return nil
+				}
+				return trailer.Store().Get()
+			}, trailers)
+			body = standardBody
+		}
+	}
+	if trailers == nil {
+		trailers = make(map[string][]string)
+	}
+	contentLength := t.Request().ContentLength().Get()
+	if req.Chunked().Get() {
+		contentLength = -1
+		if len(transferEncoding) == 0 {
+			transferEncoding = []string{"chunked"}
+		}
+	}
+	r := &std.Request{
+		Method:           string(req.Method().Get()),
+		URL:              &urlCopy,
+		Proto:            req.Protocol().Get(),
+		ProtoMinor:       req.ProtoMinor().Get(),
+		ProtoMajor:       req.ProtoMajor().Get(),
+		Header:           headers,
+		Body:             body,
+		ContentLength:    contentLength,
+		TransferEncoding: append([]string(nil), transferEncoding...),
+		Trailer:          trailers,
+		Host:             req.Host().Get(),
+		RemoteAddr:       remoteAddress(t),
+		RequestURI:       urlCopy.RequestURI(),
+		TLS:              standardTLS(t.Request(), t.Connection(), t.Features()),
+	}
+	r = r.WithContext(standardContext(t))
+	hijackFeature, _ := req.Stream().Get().(features.IHttpHijackFeature)
+	standardResponse := &internal.DefaultStandardResponse{}
+	standardResponse.CtorInit(t.Response(), hijackFeature, func() error {
+		stream := responseFeature.Body().Get()
+		if stream == nil {
+			return nil
+		}
+		return stream.Flush()
+	})
+	return r, standardResponse
+}
+
+func standardContext(ctx http.IHttpContext) context.Context {
+	token := ctx.RequestAborted().Get()
+	if token == nil {
+		return context.Background()
+	}
+	result, cancel := context.WithCancel(context.Background())
+	if token.IsCancel() {
+		cancel()
+		return result
+	}
+	token.Register(func([]any) { cancel() })
+	return result
+}
+
+func standardTLS(req http.IHttpRequest, connection http.IHttpConnection, collection features.IFeatureCollection) *tls.ConnectionState {
+	if req == nil || !req.IsHttps().Get() {
+		return nil
+	}
+	if collection != nil {
+		if feature, ok := collection.Get(core.TypeOf[features.IHttpsConnectionFeature]()).(features.IHttpsConnectionFeature); ok && feature != nil {
+			state := feature.ConnectionState()
+			return &state
+		}
+	}
+	state := &tls.ConnectionState{HandshakeComplete: true}
+	if connection == nil {
+		return state
+	}
+	for _, certificate := range connection.ClientCertificates().Get() {
+		leaf := certificate.Leaf
+		if leaf == nil && len(certificate.Certificate) != 0 {
+			leaf, _ = x509.ParseCertificate(certificate.Certificate[0])
+		}
+		if leaf != nil {
+			state.PeerCertificates = append(state.PeerCertificates, leaf)
+		}
+	}
+	return state
+}
+
+func deleteHeaderFold(headers map[string][]string, name string) {
+	for key := range headers {
+		if strings.EqualFold(key, name) {
+			delete(headers, key)
+		}
+	}
+}
+
+func headerValuesFold(headers map[string][]string, name string) []string {
+	var result []string
+	for key, values := range headers {
+		if strings.EqualFold(key, name) {
+			result = append(result, values...)
+		}
+	}
+	return result
+}
+
+func declareStandardTrailers(trailers map[string][]string, declarations []string) map[string][]string {
+	result := make(map[string][]string, len(trailers))
+	for key, values := range trailers {
+		result[key] = append([]string(nil), values...)
+	}
+	for _, declaration := range declarations {
+		for _, field := range strings.Split(declaration, ",") {
+			key := std.CanonicalHeaderKey(strings.TrimSpace(field))
+			if key == "" || isReservedTrailer(key) {
+				continue
+			}
+			if _, ok := result[key]; !ok {
+				result[key] = nil
+			}
+		}
+	}
+	return result
+}
+
+func isReservedTrailer(key string) bool {
+	return strings.EqualFold(key, header.TransferEncoding) ||
+		strings.EqualFold(key, header.Trailer) ||
+		strings.EqualFold(key, header.ContentLength)
+}
+
+func remoteAddress(ctx http.IHttpContext) string {
+	connection := ctx.Connection()
+	if connection == nil {
+		return ""
+	}
+	address := connection.RemoteIpAddress().Get()
+	if address == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(address); err == nil {
+		return address
+	}
+	port := connection.RemotePort().Get()
+	if port <= 0 {
+		return address
+	}
+	return net.JoinHostPort(address, strconv.Itoa(port))
 }

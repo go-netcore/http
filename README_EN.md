@@ -16,9 +16,9 @@
 ## Requirements
 
 - Go 1.21 or later.
-- `github.com/go-netcore/abs v1.0.2` or a compatible version.
-- `github.com/go-netcore/core v1.0.2` or a compatible version.
-- `github.com/go-netcore/ginject v1.0.1` or a compatible version.
+- `github.com/go-netcore/abs v1.0.4` or a compatible version.
+- `github.com/go-netcore/core v1.0.4` or a compatible version.
+- `github.com/go-netcore/ginject v1.0.3` or a compatible version.
 - Processing real requests requires `ghost`, `banality`, or a custom host to provide an `IHttpContext` and its feature data.
 
 ## Installation
@@ -101,15 +101,28 @@ func configure(app abshttp.IApplicationBuilder) {
 - `Session()`, `User()`, and `WebSocket()` depend on their corresponding features and follow the interface behavior when an optional feature is unavailable.
 - `RequestAborted()` exposes the request cancellation token; the host decides when cancellation occurs.
 
+## Standard-Library Adapter
+
+`DefaultHttpContext.ToStd()` returns a standard `*http.Request` and an `IHttpStandardResponse` so a `net/http`-style handler can run inside the framework pipeline:
+
+- The standard request maps Method, URL, Proto, Host, Header, Body, RemoteAddr, TransferEncoding, and Trailer. As in `net/http`, `Host` and `Transfer-Encoding` are removed from Header; chunked requests also remove `Content-Length` and have `ContentLength == -1`.
+- The standard request's `Context()` is linked to `RequestAborted()` and is canceled with it. The context does not carry framework feature values.
+- The HTTPS TLS view comes from `IHttpsConnectionFeature.ConnectionState()` and includes the handshake status, TLS version, cipher suite, ALPN, SNI, peer certificates, verified chains, OCSP, SCTs, and TLSUnique. When the feature is unavailable, it falls back to the handshake flag and available client certificates.
+- Chunked requests predeclare trailer keys from the `Trailer` header with nil values. Actual trailer values are copied after the body reaches EOF or is closed.
+- The standard response forwards headers, status, and body writes. It detects `Content-Type` from the first non-empty write when none was set, implements `http.Flusher`, and implements `http.Hijacker` when the host supports connection takeover.
+- After the standard handler returns, callers must call `CommitHeaders()` and then complete the framework response. After a successful hijack, `Loaded()` is `true`; the caller owns the connection and must not complete the framework response again.
+
 ## Response Lifecycle
 
-A response transitions through `idle -> starting -> started -> completing -> completed`:
+A response transitions through `idle -> starting -> started -> completing -> completed`; a start canceled before the body starts enters the `failed` terminal state:
 
 1. `StartAsync` runs `OnStarting` callbacks before starting the underlying body. Status and header changes no longer take effect after the response starts.
 2. `WriteBody` writes directly to the response body, or to an in-memory buffer before the response starts.
 3. `CompleteAsync` completes the underlying body and then runs `OnCompleted` callbacks.
 4. `WriteAsync` performs start, write, and completion for one-shot responses.
 5. Callback panics and write failures become task errors. A write failure still attempts to complete the response so callers do not wait forever.
+6. On the normal path, `OnStarting` and `OnCompleted` callbacks execute synchronously on the caller's goroutine. Callbacks may reenter `StartAsync` or `CompleteAsync`, but must not synchronously wait for the response task that is currently invoking them.
+7. If the response is canceled before the body starts, it enters the failed terminal state. Bodies that support abort cleanup are aborted, and `CompleteAsync` is not called.
 
 ## Concurrency and Lifetime
 
@@ -122,6 +135,7 @@ An `IHttpContext` belongs to one request. It must not be reused across requests 
 - `http` does not listen on TCP, parse HTTP/1.1 or HTTP/2 frames, or provide TLS.
 - Requests and responses require complete host-provided features; missing required features may panic or return errors.
 - The task model has no unified error type; error visibility depends on the concrete `threading.Task` implementation.
+- `ToStd` creates an adapter view for the current request. It does not copy framework features, execute a standard handler, or complete the framework response automatically.
 - Session, authentication/authorization, and WebSocket implementations live in other modules; this module exposes contexts and contract adapters.
 - `Map` matches only complete path segments and does not provide route parameters, HTTP-method matching, or route precedence. Those capabilities belong to the `routing` module.
 

@@ -16,9 +16,9 @@
 ## 使用要求
 
 - Go 1.21 或更高版本。
-- `github.com/go-netcore/abs v1.0.2` 或兼容版本。
-- `github.com/go-netcore/core v1.0.2` 或兼容版本。
-- `github.com/go-netcore/ginject v1.0.1` 或兼容版本。
+- `github.com/go-netcore/abs v1.0.4` 或兼容版本。
+- `github.com/go-netcore/core v1.0.4` 或兼容版本。
+- `github.com/go-netcore/ginject v1.0.3` 或兼容版本。
 - 实际运行请求时，需要由 `ghost`、`banality` 或自定义宿主提供 `IHttpContext` 和对应的 Feature 数据。
 
 ## 安装
@@ -101,15 +101,28 @@ func configure(app abshttp.IApplicationBuilder) {
 - `Session()`、`User()` 和 `WebSocket()` 依赖对应 Feature；缺少可选 Feature 时按接口约定返回空值或默认对象。
 - `RequestAborted()` 提供请求取消令牌，具体取消时机由宿主决定。
 
+## 标准库适配
+
+`DefaultHttpContext.ToStd()` 返回标准库 `*http.Request` 和 `IHttpStandardResponse`，用于在框架管线中执行 `net/http` 风格的处理器：
+
+- 标准请求映射 Method、URL、Proto、Host、Header、Body、RemoteAddr、TransferEncoding 和 Trailer；与 `net/http` 一致，`Host` 和 `Transfer-Encoding` 从 `Header` 移除，分块请求同时移除 `Content-Length`，`ContentLength` 为 `-1`。
+- 标准请求的 `Context()` 与 `RequestAborted()` 关联；请求取消时 `Context().Done()` 同步关闭。该 Context 不携带框架 Feature 值。
+- HTTPS 请求的 TLS 视图来自 `IHttpsConnectionFeature.ConnectionState()`，包含握手完成标志、TLS 版本、密码套件、ALPN、SNI、对端证书、验证链、OCSP、SCT 和 TLSUnique；缺少该 Feature 时仅回退为握手完成标志和可用客户端证书。
+- 分块请求会从 `Trailer` 声明预置标准请求的 Trailer 键，值为 `nil`；Body 读到 EOF 或 Close 后再同步实际值。
+- 标准响应转发 Header、状态码和 Body，未显式设置 `Content-Type` 时按首次写入内容探测；实现 `http.Flusher`，宿主支持时还实现 `http.Hijacker`。
+- 标准处理器返回后，调用方应先 `CommitHeaders()`，再完成框架响应；处理器成功 Hijack 后 `Loaded()` 为 `true`，调用方接管连接且不得再次完成框架响应。
+
 ## 响应生命周期
 
-响应按 `idle -> starting -> started -> completing -> completed` 流转：
+响应按 `idle -> starting -> started -> completing -> completed` 流转；首次启动被取消时进入 `failed` 终态：
 
 1. `StartAsync` 先执行 `OnStarting` 回调，再启动底层响应体；启动后修改状态码和 Header 不再生效。
 2. `WriteBody` 直接写入响应体；未开始时先进入内存缓冲。
 3. `CompleteAsync` 完成底层响应体，再执行 `OnCompleted` 回调。
 4. `WriteAsync` 依次执行启动、写入和完成，适合一次性响应。
 5. 回调 panic 和写入错误转为任务错误；写入失败仍会尽量完成响应，避免上层永久等待。
+6. 正常路径下，`OnStarting`/`OnCompleted` 回调在调用方协程同步执行。回调可以重入 `StartAsync`/`CompleteAsync`，但不得同步等待正在执行当前回调的响应任务。
+7. 启动在响应体开始前被取消时，响应进入失败终态；支持的响应体会执行中止清理，且不会再调用 `CompleteAsync`。
 
 ## 并发与生命周期
 
@@ -122,6 +135,7 @@ func configure(app abshttp.IApplicationBuilder) {
 - `http` 不监听 TCP、不解析 HTTP/1.1 或 HTTP/2 帧，也不负责 TLS。
 - 请求和响应依赖宿主提供的 Feature 完整性；缺少必需 Feature 时会 panic 或返回错误。
 - 任务模型不提供统一错误类型；错误可观测性取决于具体 `threading.Task` 实现。
+- `ToStd` 创建的是当前请求的适配视图，不复制框架 Feature，也不负责执行标准处理器或自动完成响应。
 - Session、认证授权和 WebSocket 的具体实现位于其他模块，本模块只提供上下文入口和契约适配。
 - `Map` 只按路径段匹配，不提供路由参数、HTTP 方法匹配或优先级排序；这些能力由 `routing` 模块提供。
 

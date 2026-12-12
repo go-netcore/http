@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/url"
 	"sync"
@@ -144,14 +145,17 @@ func (t *fakeResponseFeature) RequestFeature() features.IHttpRequestFeature { re
 var _ features.IHttpResponseFeature = (*fakeResponseFeature)(nil)
 
 type fakeResponseBodyFeature struct {
-	mu        sync.Mutex
-	started   bool
-	completed bool
-	startedN  int
-	completeN int
-	body      bytes.Buffer
-	events    []string
-	writeErr  error
+	mu          sync.Mutex
+	started     bool
+	completed   bool
+	startedN    int
+	completeN   int
+	abortN      int
+	body        bytes.Buffer
+	events      []string
+	startErr    error
+	completeErr error
+	writeErr    error
 }
 
 func (t *fakeResponseBodyFeature) WriteBody(p []byte) (int, error) {
@@ -171,8 +175,16 @@ func (t *fakeResponseBodyFeature) HasStarted() bool {
 	defer t.mu.Unlock()
 	return t.started
 }
-func (t *fakeResponseBodyFeature) StartAsync(*threading.CancellationToken) threading.Task {
+func (t *fakeResponseBodyFeature) StartAsync(cancellationToken *threading.CancellationToken) threading.Task {
+	if cancellationToken != nil && cancellationToken.IsCancel() {
+		return threading.FromError(errors.New("task was canceled"))
+	}
 	t.mu.Lock()
+	if t.startErr != nil {
+		err := t.startErr
+		t.mu.Unlock()
+		return threading.FromError(err)
+	}
 	if !t.started {
 		t.events = append(t.events, "start")
 	}
@@ -181,11 +193,25 @@ func (t *fakeResponseBodyFeature) StartAsync(*threading.CancellationToken) threa
 	t.mu.Unlock()
 	return threading.CompletedTask()
 }
+func (t *fakeResponseBodyFeature) AbortAsync() threading.Task {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.events = append(t.events, "abort")
+	t.started = true
+	t.completed = true
+	t.abortN++
+	return threading.CompletedTask()
+}
 func (t *fakeResponseBodyFeature) SendFileAsync(string, int64, int64, *threading.CancellationToken) threading.Task {
 	return threading.CompletedTask()
 }
 func (t *fakeResponseBodyFeature) CompleteAsync() threading.Task {
 	t.mu.Lock()
+	if t.completeErr != nil {
+		err := t.completeErr
+		t.mu.Unlock()
+		return threading.FromError(err)
+	}
 	t.events = append(t.events, "complete")
 	t.completed = true
 	t.completeN++
@@ -206,6 +232,12 @@ func (t *fakeResponseBodyFeature) Counts() (int, int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.startedN, t.completeN
+}
+
+func (t *fakeResponseBodyFeature) AbortCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.abortN
 }
 
 func (t *fakeResponseBodyFeature) Events() []string {

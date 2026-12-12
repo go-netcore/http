@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	abshttp "github.com/go-netcore/abs/http"
+	"github.com/go-netcore/abs/http"
 	"github.com/go-netcore/abs/http/features"
 	"github.com/go-netcore/core"
 	"github.com/go-netcore/core/threading"
@@ -16,7 +16,7 @@ import (
 func newBuilderTestApp(t *testing.T) *ApplicationBuilder {
 	t.Helper()
 	services := core.New[*ginject.ServiceCollection]()
-	ginject.AddSingleton[abshttp.IMiddlewareFactory, *abshttp.MiddlewareFactory](services)
+	ginject.AddSingleton[http.IMiddlewareFactory, *http.MiddlewareFactory](services)
 	app := core.New[*ApplicationBuilder](services.BuildServiceProvider(nil))
 	return app
 }
@@ -33,8 +33,8 @@ func TestApplicationBuilderBuildDoesNotMutateComponents(t *testing.T) {
 	app := newBuilderTestApp(t)
 	var mu sync.Mutex
 	calls := 0
-	app.Use(func(next abshttp.RequestHandler) abshttp.RequestHandler {
-		return func(context abshttp.IHttpContext) threading.Task {
+	app.Use(func(next http.RequestHandler) http.RequestHandler {
+		return func(context http.IHttpContext) threading.Task {
 			mu.Lock()
 			calls++
 			mu.Unlock()
@@ -151,17 +151,17 @@ func TestApplicationBuilderBuildPropagatesResponseError(t *testing.T) {
 func TestApplicationBuilderMiddlewareOrderAndShortCircuit(t *testing.T) {
 	app := newBuilderTestApp(t)
 	order := make([]string, 0, 3)
-	app.Use(func(next abshttp.RequestHandler) abshttp.RequestHandler {
-		return func(context abshttp.IHttpContext) threading.Task {
+	app.Use(func(next http.RequestHandler) http.RequestHandler {
+		return func(context http.IHttpContext) threading.Task {
 			order = append(order, "use")
 			return next(context)
 		}
 	})
-	app.UseAsync(func(context abshttp.IHttpContext, next abshttp.RequestHandler) threading.Task {
+	app.UseAsync(func(context http.IHttpContext, next http.RequestHandler) threading.Task {
 		order = append(order, "async")
 		return next(context)
 	})
-	app.Run(func(context abshttp.IHttpContext) threading.Task {
+	app.Run(func(context http.IHttpContext) threading.Task {
 		order = append(order, "run")
 		return threading.CompletedTask()
 	})
@@ -176,9 +176,9 @@ func TestApplicationBuilderConstructsConvergenceMiddlewareAtBuildTime(t *testing
 	app := newBuilderTestApp(t)
 	constructed := 0
 	executed := 0
-	app.Use(func(next abshttp.RequestHandler) abshttp.RequestHandler {
+	app.Use(func(next http.RequestHandler) http.RequestHandler {
 		constructed++
-		return func(context abshttp.IHttpContext) threading.Task {
+		return func(context http.IHttpContext) threading.Task {
 			executed++
 			return next(context)
 		}
@@ -216,13 +216,13 @@ func TestApplicationBuilderMapMatchesOnlyCompleteSegments(t *testing.T) {
 	app := newBuilderTestApp(t)
 	matched := 0
 	fallback := 0
-	app.Map("/api", func(branch abshttp.IApplicationBuilder) {
-		branch.Run(func(abshttp.IHttpContext) threading.Task {
+	app.Map("/api", func(branch http.IApplicationBuilder) {
+		branch.Run(func(http.IHttpContext) threading.Task {
 			matched++
 			return threading.CompletedTask()
 		})
 	})
-	app.Run(func(abshttp.IHttpContext) threading.Task {
+	app.Run(func(http.IHttpContext) threading.Task {
 		fallback++
 		return threading.CompletedTask()
 	})
@@ -239,8 +239,8 @@ func TestApplicationBuilderMapMatchesOnlyCompleteSegments(t *testing.T) {
 func TestApplicationBuilderMapIsLiteralAndRestoresPath(t *testing.T) {
 	app := newBuilderTestApp(t)
 	var branchPath, branchBase string
-	app.Map("/api.(v1)", func(branch abshttp.IApplicationBuilder) {
-		branch.Run(func(context abshttp.IHttpContext) threading.Task {
+	app.Map("/api.(v1)", func(branch http.IApplicationBuilder) {
+		branch.Run(func(context http.IHttpContext) threading.Task {
 			branchPath = context.Request().Path().Get()
 			branchBase = context.Request().PathBase().Get()
 			return threading.CompletedTask()
@@ -263,9 +263,9 @@ func TestApplicationBuilderMapIsLiteralAndRestoresPath(t *testing.T) {
 func TestApplicationBuilderNestedMapUsesPathBase(t *testing.T) {
 	app := newBuilderTestApp(t)
 	var branchPath, branchBase string
-	app.Map("/api", func(branch abshttp.IApplicationBuilder) {
-		branch.Map("/v1", func(inner abshttp.IApplicationBuilder) {
-			inner.Run(func(context abshttp.IHttpContext) threading.Task {
+	app.Map("/api", func(branch http.IApplicationBuilder) {
+		branch.Map("/v1", func(inner http.IApplicationBuilder) {
+			inner.Run(func(context http.IHttpContext) threading.Task {
 				branchPath = context.Request().Path().Get()
 				branchBase = context.Request().PathBase().Get()
 				return threading.CompletedTask()
@@ -282,13 +282,13 @@ func TestApplicationBuilderMapSkipsConnectionContextWithoutRequestFeature(t *tes
 	app := newBuilderTestApp(t)
 	matched := false
 	fallback := false
-	app.Map("/debug/pprof", func(branch abshttp.IApplicationBuilder) {
-		branch.Run(func(abshttp.IHttpContext) threading.Task {
+	app.Map("/debug/pprof", func(branch http.IApplicationBuilder) {
+		branch.Run(func(http.IHttpContext) threading.Task {
 			matched = true
 			return threading.CompletedTask()
 		})
 	})
-	app.Run(func(abshttp.IHttpContext) threading.Task {
+	app.Run(func(http.IHttpContext) threading.Task {
 		fallback = true
 		return threading.CompletedTask()
 	})
@@ -313,16 +313,16 @@ func TestApplicationBuilderMapWhenSkipsConnectionContextWithoutRequestFeature(t 
 	predicateCalled := false
 	branchCalled := false
 	fallback := false
-	app.MapWhen(func(abshttp.IHttpContext) bool {
+	app.MapWhen(func(http.IHttpContext) bool {
 		predicateCalled = true
 		return true
-	}, func(branch abshttp.IApplicationBuilder) {
-		branch.Run(func(abshttp.IHttpContext) threading.Task {
+	}, func(branch http.IApplicationBuilder) {
+		branch.Run(func(http.IHttpContext) threading.Task {
 			branchCalled = true
 			return threading.CompletedTask()
 		})
 	})
-	app.Run(func(abshttp.IHttpContext) threading.Task {
+	app.Run(func(http.IHttpContext) threading.Task {
 		fallback = true
 		return threading.CompletedTask()
 	})
@@ -346,7 +346,7 @@ func TestApplicationBuilderMapWhenSkipsConnectionContextWithoutRequestFeature(t 
 }
 
 type builderTestRequest struct {
-	abshttp.IHttpRequest
+	http.IHttpRequest
 	path     string
 	pathBase string
 }
@@ -374,7 +374,7 @@ func (t *builderTestRequest) PathBase() core.Property[string] {
 }
 
 type builderTestResponse struct {
-	abshttp.IHttpResponse
+	http.IHttpResponse
 	mu          sync.Mutex
 	status      int
 	started     bool
@@ -427,8 +427,8 @@ type builderTestContext struct {
 	features features.IFeatureCollection
 }
 
-func (t *builderTestContext) Request() abshttp.IHttpRequest   { return t.request }
-func (t *builderTestContext) Response() abshttp.IHttpResponse { return t.response }
+func (t *builderTestContext) Request() http.IHttpRequest   { return t.request }
+func (t *builderTestContext) Response() http.IHttpResponse { return t.response }
 func (t *builderTestContext) Features() features.IFeatureCollection {
 	return t.features
 }

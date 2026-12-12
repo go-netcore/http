@@ -14,9 +14,9 @@
 //
 // # Requirements
 //
-// Go 1.21 or later, github.com/go-netcore/abs v1.0.2 or a compatible version,
-// github.com/go-netcore/core v1.0.2 or a compatible version, and
-// github.com/go-netcore/ginject v1.0.1 or a compatible version are required.
+// Go 1.21 or later, github.com/go-netcore/abs v1.0.4 or a compatible version,
+// github.com/go-netcore/core v1.0.4 or a compatible version, and
+// github.com/go-netcore/ginject v1.0.3 or a compatible version are required.
 //
 // # Building a pipeline
 //
@@ -59,15 +59,40 @@
 // WebSocket, and RequestAborted depend on their corresponding optional features
 // and the lifetime policy of the host.
 //
+// # Standard-library adapter
+//
+// DefaultHttpContext.ToStd returns a standard *http.Request and an
+// IHttpStandardResponse for running net/http-style handlers. The request maps
+// the current method, URL, protocol, headers, body, connection metadata, TLS
+// state, and trailers. Host and Transfer-Encoding are removed from Header, as in
+// net/http; chunked requests also drop Content-Length and predeclare trailer keys.
+// Chunked requests use ContentLength -1, and request trailer values become
+// visible after the body reaches EOF or is closed. The TLS view is taken from
+// IHttpsConnectionFeature.ConnectionState and includes the handshake status,
+// protocol version, cipher suite, ALPN, SNI, peer certificates, verified chains,
+// OCSP, SCTs, and TLSUnique when the host provides the feature. The standard
+// request context is canceled together with RequestAborted, but does not carry
+// framework feature values.
+//
+// The standard response implements http.ResponseWriter, http.Flusher, and,
+// when the host provides IHttpHijackFeature, http.Hijacker. After a standard
+// handler returns, callers must call CommitHeaders and then complete the
+// framework response. A successful hijack reports Loaded() == true; the caller
+// then owns the connection and must not complete the framework response again.
+//
 // # Response lifecycle
 //
 // Responses transition from idle to starting, started, completing, and
-// completed. StartAsync runs OnStarting callbacks before starting the body, and
-// CompleteAsync completes the body before running OnCompleted callbacks.
-// WriteAsync performs start, write, and completion for one-shot responses.
-// Status and header changes are ignored after the response starts. Callback
-// panics and body write failures are exposed through the task error contract when
-// the concrete task supports it.
+// completed; a canceled start enters failed instead. StartAsync runs OnStarting
+// callbacks before starting the body, and CompleteAsync completes the body
+// before running OnCompleted callbacks. On the normal path, callbacks execute
+// synchronously on the caller's goroutine. Callbacks may reenter StartAsync or
+// CompleteAsync, but must not synchronously wait for the response operation that
+// is currently invoking them. A canceled start aborts the body when supported
+// and does not invoke CompleteAsync. WriteAsync performs start, write, and
+// completion for one-shot responses. Status and header changes are ignored after
+// the response starts. Callback panics and body write failures are exposed
+// through the task error contract when the concrete task supports it.
 //
 // # Concurrency
 //
